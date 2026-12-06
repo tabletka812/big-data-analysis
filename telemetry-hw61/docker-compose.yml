@@ -1,0 +1,56 @@
+# pipeline → (predictions.csv) → loader → db (PostgreSQL) ← bi (Metabase, http://localhost:3000)
+# Запуск: cp .env.example .env  # укажите DATA_DIR
+#         docker compose up --build
+name: telemetry
+
+services:
+  pipeline:
+    build: .
+    command: ["--target", "warning_or_error", "--model", "logistic",
+              "--output-dir", "/app/artifacts",
+              "--features-path", "/app/artifacts/features.parquet"]
+    volumes:
+      - ${DATA_DIR:?Укажите DATA_DIR в .env — путь к папке out из tdg_S.zip}:/app/data/out:ro
+      - ./artifacts/compose:/app/artifacts
+
+  db:
+    image: postgres:16
+    environment:
+      POSTGRES_DB: telemetry
+      POSTGRES_USER: telemetry
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-telemetry}
+    ports: ["5432:5432"]
+    volumes: [pgdata:/var/lib/postgresql/data]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U telemetry -d telemetry"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  loader:
+    image: postgres:16
+    depends_on:
+      pipeline: {condition: service_completed_successfully}
+      db: {condition: service_healthy}
+    environment:
+      PGHOST: db
+      PGDATABASE: telemetry
+      PGUSER: telemetry
+      PGPASSWORD: ${POSTGRES_PASSWORD:-telemetry}
+    volumes:
+      - ./artifacts/compose:/artifacts:ro
+      - ./docker/load_predictions.sql:/load_predictions.sql:ro
+    entrypoint: ["psql", "-f", "/load_predictions.sql"]
+
+  bi:
+    image: metabase/metabase
+    depends_on:
+      db: {condition: service_healthy}
+    environment:
+      MB_DB_FILE: /metabase-data/metabase.db
+    ports: ["3000:3000"]
+    volumes: [metabase-data:/metabase-data]
+
+volumes:
+  pgdata:
+  metabase-data:

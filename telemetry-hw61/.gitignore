@@ -1,4 +1,10 @@
 .venv/
 __pycache__/
-data/
+.pytest_cache/
+.coverage
+# Сырые данные не храним в Git. data/features.parquet версионирует DVC.
+data/out/
 artifacts/
+.env
+mlflow.db
+mlruns/

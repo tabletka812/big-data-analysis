@@ -1,6 +1,7 @@
 {
   "data_dir": "data/out",
   "output_dir": "artifacts",
+  "features_path": "data/features.parquet",
   "features": [
     "records", "errors", "error_share", "warn_share", "load_mean", "load_max",
     "sessions_mean", "err_rate_mean", "err_rate_max", "latency_mean", "latency_max",
@@ -27,5 +28,12 @@
                    0.55, 0.60, 0.65, 0.70, 0.75, 0.80, 0.85, 0.90, 0.95],
     "cost_fn": 10, "cost_fp": 1, "min_recall": 0.8,
     "min_daily_capacity": 20, "nodes_per_alert": 2
-  }
+  },
+  "quality_gates": {
+    "max_null_node_share": 0.05, "max_bad_ts_share": 0.05, "max_duplicate_share": 0.01,
+    "warn_out_of_range_share": 0.01,
+    "max_feature_null_share": 0.999, "warn_feature_null_share": 0.5
+  },
+  "retry": {"attempts": 3, "base_delay": 1.0, "factor": 2.0},
+  "mlflow": {"enabled": false, "tracking_uri": "sqlite:///mlflow.db", "experiment": "telemetry_6.2"}
 }

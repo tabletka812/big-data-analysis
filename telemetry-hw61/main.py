@@ -1,9 +1,10 @@
-"""Прогноз сбоя сетевого узла на следующий час (ДЗ 6.1)."""
+"""Прогноз сбоя сетевого узла на следующий час (ДЗ 6.1–6.2)."""
 import argparse
 import io
 import json
 import logging
 import os
+import time
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
@@ -19,19 +20,31 @@ from sklearn.model_selection import RandomizedSearchCV, TimeSeriesSplit
 from sklearn.pipeline import make_pipeline
 from sklearn.preprocessing import StandardScaler
 
+from quality import check_features, check_raw, parse_ts
+from retry import retry
+
 LOG = logging.getLogger(__name__)
 HOUR = pd.Timedelta(hours=1)
 NUMERIC = ["load_pct", "active_sessions", "error_rate", "latency_ms", "temperature_c"]
 
 
-def load_data(data_dir):
-    """Прочитать обе поставки в стабильном порядке, сохранив поля для дедупликации."""
+def read_jsonl(file):
+    return pd.read_json(file, lines=True, convert_dates=False, dtype=False)
+
+
+def load_data(data_dir, retry_cfg=None):
+    """Прочитать обе поставки в стабильном порядке, сохранив поля для дедупликации.
+
+    Чтение каждого файла обёрнуто в @retry: сбой сети или диска (OSError)
+    повторяется с экспоненциальной задержкой, ошибки содержимого — нет.
+    """
+    read = retry(**(retry_cfg or {}))(read_jsonl)
     frames = []
     for source in ("raw", "late_delivery"):
         files = sorted((data_dir / source / "telemetry").glob("dt=*/telemetry.jsonl"))
         LOG.info("%s: %d файлов", source, len(files))
         for file in files:
-            part = pd.read_json(file, lines=True, convert_dates=False, dtype=False)
+            part = read(file)
             if part.empty:
                 continue
             missing = {"ts", "node_id", "level", *NUMERIC} - set(part)
@@ -48,12 +61,7 @@ def aggregate_hours(raw):
     LOG.info("Строк во входе: %d, полных дублей: %d", len(raw), len(raw) - len(df))
     df["node_id"] = df["node_id"].astype("string").str.strip().str.upper()
     df = df.loc[df["node_id"].notna() & ~df["node_id"].isin(["", "NONE", "NAN", "NULL"])].copy()
-    # В ISO год идёт первым, в остальных форматах курса день идёт первым.
-    ts = pd.to_datetime(df["ts"], format="ISO8601", errors="coerce", utc=True)
-    invalid = ts.isna()
-    ts.loc[invalid] = pd.to_datetime(df.loc[invalid, "ts"], format="mixed", dayfirst=True,
-                                     errors="coerce", utc=True)
-    df["hour_ts"] = ts.dt.floor("h")
+    df["hour_ts"] = parse_ts(df["ts"]).dt.floor("h")
     for col in NUMERIC:
         df[col] = pd.to_numeric(df[col], errors="coerce")
     for col, low, high in [("load_pct", 0, 100), ("error_rate", 0, 1)]:
@@ -208,32 +216,135 @@ def evaluate(model, parts, cfg):
             "events": {name: int(part["failure"].sum()) for name, part in parts.items()}}
 
 
+def atomic_write(target, write):
+    """Записать файл во временный рядом и атомарно заменить target."""
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with NamedTemporaryFile(dir=target.parent, delete=False, suffix=target.suffix) as temp:
+        path = Path(temp.name)
+    try:
+        write(path)
+        os.replace(path, target)
+    finally:
+        path.unlink(missing_ok=True)
+
+
 def save_results(folder, model, cfg, metrics):
-    folder.mkdir(parents=True, exist_ok=True)
     binary = io.BytesIO()
     joblib.dump(model, binary)
     entries = {"model.joblib": binary.getvalue()}
     for name, obj in [("config.json", cfg), ("metrics.json", metrics), ("features.json", cfg["features"])]:
         entries[name] = json.dumps(obj, indent=2, ensure_ascii=False, allow_nan=False).encode()
-    with NamedTemporaryFile(dir=folder, delete=False) as temp:
-        path = Path(temp.name)
-    try:
+
+    def write(path):
         with ZipFile(path, "w") as archive:
             for name, content in entries.items():
                 archive.writestr(ZipInfo(name), content, compress_type=ZIP_DEFLATED)
-        os.replace(path, folder / "run.zip")
-    finally:
-        path.unlink(missing_ok=True)
+    atomic_write(folder / "run.zip", write)
 
 
-def main():
+def feature_table(parts, cfg):
+    """Признаки и метка всех выборок одной таблицей — версионируется через DVC."""
+    cols = ["node_id", "hour_ts", *cfg["features"], "failure"]
+    return pd.concat([part[cols].assign(split=name) for name, part in parts.items()],
+                     ignore_index=True)
+
+
+def predictions_table(model, parts, cfg, threshold):
+    """Прогнозы для validation и test — их загружает в БД сервис loader для BI."""
+    frames = []
+    for name in ("validation", "test"):
+        part = parts[name]
+        prob = event_probability(model, part[cfg["features"]])
+        frames.append(pd.DataFrame({
+            "node_id": part["node_id"].astype(str).to_numpy(),
+            "hour_ts": part["hour_ts"].dt.strftime("%Y-%m-%dT%H:%M:%SZ").to_numpy(),
+            "split": name, "probability": np.round(prob, 6),
+            "alert": (prob >= threshold).astype(int), "failure": part["failure"].to_numpy()}))
+    return pd.concat(frames, ignore_index=True)
+
+
+def log_mlflow(cfg, metrics, output_dir):
+    """Записать run в MLflow, если библиотека установлена (необязательный шаг)."""
+    settings = cfg.get("mlflow") or {}
+    if not settings.get("enabled"):
+        return
+    try:
+        import mlflow
+    except ImportError:
+        LOG.warning("MLflow включён в конфиге, но не установлен: pip install mlflow")
+        return
+    mlflow.set_tracking_uri(settings["tracking_uri"])
+    mlflow.set_experiment(settings["experiment"])
+    with mlflow.start_run(run_name=f"{cfg['target']['mode']}-{metrics['model']}"):
+        mlflow.log_params({"model": metrics["model"], "target": cfg["target"]["mode"],
+                           "threshold": metrics["threshold"], "seed": cfg["random_state"]})
+        mlflow.log_metrics({k: v for k, v in metrics["test"].items()
+                            if isinstance(v, (int, float)) and not isinstance(v, bool)})
+        mlflow.log_artifact(str(output_dir / "run.zip"))
+
+
+class Stage:
+    """Замер длительности этапа для журнала (технический мониторинг)."""
+
+    def __init__(self, name, timings):
+        self.name, self.timings = name, timings
+
+    def __enter__(self):
+        LOG.info("Этап %s: старт", self.name)
+        self.start = time.perf_counter()
+
+    def __exit__(self, *exc):
+        self.timings[self.name] = round(time.perf_counter() - self.start, 2)
+        if exc[0] is None:
+            LOG.info("Этап %s: %.2f с", self.name, self.timings[self.name])
+
+
+def run_pipeline(cfg, data_dir, output_dir, features_path=None):
+    """Единый сценарий: загрузка → проверки → признаки → обучение → оценка → артефакты."""
+    gates, timings = cfg["quality_gates"], {}
+    with Stage("load_data", timings):
+        raw = load_data(data_dir, cfg.get("retry"))
+    with Stage("quality_raw", timings):
+        raw_report = check_raw(raw, gates)
+    with Stage("preprocess", timings):
+        parts, target = preprocess(raw, cfg)
+        del raw
+    with Stage("quality_features", timings):
+        feature_report = check_features(parts, cfg["features"], gates)
+    if features_path is not None:
+        with Stage("save_features", timings):
+            table = feature_table(parts, cfg)
+            atomic_write(features_path, lambda path: table.to_parquet(path, index=False))
+            LOG.info("Признаки: %s (%d строк)", features_path, len(table))
+    with Stage("train_model", timings):
+        model, params = train_model(parts["train"], cfg)
+    with Stage("evaluate", timings):
+        metrics = evaluate(model, parts, cfg)
+    actual_model = (model.steps[-1][1] if hasattr(model, "steps") else model).__class__.__name__
+    metrics.update(model=actual_model, requested_model=cfg["model"], parameters=params,
+                   target=target, quality={"raw": raw_report, "features": feature_report})
+    with Stage("save_results", timings):
+        save_results(output_dir, model, cfg, metrics)
+        predictions = predictions_table(model, parts, cfg, metrics["threshold"])
+        atomic_write(output_dir / "predictions.csv",
+                     lambda path: predictions.to_csv(path, index=False))
+    log_mlflow(cfg, metrics, output_dir)
+    LOG.info("Длительность этапов, с: %s", timings)
+    LOG.info("Сохранено: %s. Порог: %.2f, AP: %s", output_dir / "run.zip",
+             metrics["threshold"], metrics["test"]["average_precision"])
+    return metrics
+
+
+def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", type=Path, default=Path(__file__).with_name("config.json"))
     parser.add_argument("--data-dir", type=Path, help="Папка out после распаковки tdg_S.zip")
     parser.add_argument("--output-dir", type=Path)
+    parser.add_argument("--features-path", type=Path, help="Куда сохранить features.parquet")
+    parser.add_argument("--no-features", action="store_true", help="Не сохранять features.parquet")
     parser.add_argument("--model", choices=["logistic", "xgboost"])
     parser.add_argument("--target", choices=["error", "warning_or_error"])
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     cfg = json.loads(args.config.read_text(encoding="utf-8"))
     for key in ("data_dir", "output_dir", "model"):
         if getattr(args, key) is not None:
@@ -243,20 +354,11 @@ def main():
     base = args.config.resolve().parent
     data_dir = args.data_dir.resolve() if args.data_dir else base / cfg["data_dir"]
     output_dir = args.output_dir.resolve() if args.output_dir else base / cfg["output_dir"]
-    LOG.info("Загрузка телеметрии")
-    raw = load_data(data_dir)
-    LOG.info("Подготовка почасовых признаков")
-    parts, target = preprocess(raw, cfg)
-    del raw
-    LOG.info("Обучение модели %s", cfg["model"])
-    model, params = train_model(parts["train"], cfg)
-    LOG.info("Выбор порога на validation и оценка на test")
-    metrics = evaluate(model, parts, cfg)
-    actual_model = (model.steps[-1][1] if hasattr(model, "steps") else model).__class__.__name__
-    metrics.update(model=actual_model, requested_model=cfg["model"], parameters=params, target=target)
-    save_results(output_dir, model, cfg, metrics)
-    LOG.info("Сохранено: %s. Порог: %.2f, AP: %s", output_dir / "run.zip",
-             metrics["threshold"], metrics["test"]["average_precision"])
+    features_path = None
+    if not args.no_features:
+        features_path = (args.features_path.resolve() if args.features_path
+                         else base / cfg["features_path"])
+    return run_pipeline(cfg, data_dir, output_dir, features_path)
 
 
 if __name__ == "__main__":

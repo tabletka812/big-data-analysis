@@ -1,0 +1,38 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  tests:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: telemetry-hw61
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.14"
+          cache: pip
+          cache-dependency-path: telemetry-hw61/requirements*.txt
+      - name: Установка зависимостей
+        run: pip install -r requirements.txt -r requirements-dev.txt
+      - name: Тесты pytest с покрытием
+        run: pytest --cov=. --cov-report=term-missing
+
+  docker:
+    needs: tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Сборка образа
+        run: docker build -t telemetry-hw61:${{ github.sha }} telemetry-hw61
+      - name: Проверка запуска образа
+        run: docker run --rm telemetry-hw61:${{ github.sha }} --help
+      - name: Проверка docker-compose.yml
+        working-directory: telemetry-hw61
+        env:
+          DATA_DIR: /tmp
+        run: docker compose config --quiet
